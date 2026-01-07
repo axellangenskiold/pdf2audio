@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 .DS_Store
 voices/
+voices/en_US-lessac-medium.onnx
