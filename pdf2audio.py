@@ -1,64 +1,110 @@
 #!/usr/bin/env python3
 
 import sys
-import fitz
 import tempfile
 import textwrap
-import wave
-import json
+import urllib.request
 from pathlib import Path
+
+import fitz  # PyMuPDF
 from pydub import AudioSegment
-from piper import PiperVoice
+from TTS.api import TTS
 
-VOICE_PATH = "voices/en_US-lessac-medium.onnx"
-VOICE_CONFIG = "voices/en_US-lessac-medium.onnx.json"
-CHUNK_SIZE = 2000
+# =========================
+# CONFIG
+# =========================
 
-def extract_text(pdf_path):
-    doc = fitz.open(pdf_path)
-    text = ""
-    for page in doc:
-        text += page.get_text() + "\n"
-    return text.strip()
+MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
 
-def split_text(text, chunk_size):
-    return textwrap.wrap(text, chunk_size)
+CHUNK_SIZE = 1800
+PAUSE_MS = 250
+TARGET_DBFS = -16.0
 
-def audiochunk_to_bytes(chunk):
-    """
-    Convert Piper AudioChunk to raw PCM bytes.
-    Handles all known Piper versions.
-    """
-    # Most recent versions
-    if hasattr(chunk, "pcm"):
-        return chunk.pcm
+ASSETS_DIR = Path(__file__).parent / "assets"
+VOICE_REF = ASSETS_DIR / "voice_ref.wav"
 
-    # Some versions expose numpy array
-    if hasattr(chunk, "samples"):
-        return chunk.samples.tobytes()
+# Public-domain English voice (stable, Hugging Face hosted)
+VOICE_URL = (
+    "https://huggingface.co/datasets/openslr/openslr/resolve/main/"
+    "SLR12/clean/84/121123/84-121123-0000.flac"
+)
 
-    # Some expose raw audio bytes
-    if hasattr(chunk, "audio"):
-        audio = chunk.audio
-        return audio.tobytes() if hasattr(audio, "tobytes") else audio
+# =========================
+# HELPERS
+# =========================
 
-    # Last resort: inspect __dict__
-    for v in vars(chunk).values():
-        if hasattr(v, "tobytes"):
-            return v.tobytes()
-        if isinstance(v, (bytes, bytearray)):
-            return bytes(v)
+def ensure_voice_ref():
+    ASSETS_DIR.mkdir(exist_ok=True)
 
-    raise RuntimeError(
-        f"Unsupported Piper AudioChunk format: {chunk.__dict__}"
+    if VOICE_REF.exists():
+        return
+
+    print("Downloading default voice reference...")
+
+    tmp_flac = ASSETS_DIR / "voice_ref.flac"
+
+    req = urllib.request.Request(
+        VOICE_URL,
+        headers={"User-Agent": "Mozilla/5.0"},
     )
+
+    with urllib.request.urlopen(req) as r:
+        tmp_flac.write_bytes(r.read())
+
+    # Convert FLAC → WAV using pydub/ffmpeg
+    audio = AudioSegment.from_file(tmp_flac)
+    audio = audio.set_channels(1).set_frame_rate(22050)
+    audio.export(VOICE_REF, format="wav")
+
+    tmp_flac.unlink()
+
+def extract_text(pdf_path: Path) -> str:
+    doc = fitz.open(str(pdf_path))
+    pages = [page.get_text() for page in doc]
+    text = "\n".join(pages).strip()
+    return text.replace("\u00ad", "")
+
+def split_text(text: str, chunk_size: int):
+    paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
+    chunks, current = [], ""
+
+    for p in paragraphs:
+        if len(current) + len(p) + 1 <= chunk_size:
+            current = (current + " " + p).strip()
+        else:
+            if current:
+                chunks.append(current)
+            if len(p) <= chunk_size:
+                current = p
+            else:
+                chunks.extend(textwrap.wrap(p, chunk_size))
+                current = ""
+    if current:
+        chunks.append(current)
+
+    return chunks
+
+def normalize(audio: AudioSegment, target_dbfs: float) -> AudioSegment:
+    if audio.dBFS == float("-inf"):
+        return audio
+    return audio.apply_gain(target_dbfs - audio.dBFS)
+
+# =========================
+# MAIN
+# =========================
 
 def main():
     if len(sys.argv) != 2:
-        print("Usage: python3 pdf2audio.py <path_to_pdf>")
+        print("Usage: python pdf2audio.py <path_to_pdf>")
         sys.exit(1)
 
     pdf_path = Path(sys.argv[1]).expanduser().resolve()
+    if not pdf_path.exists():
+        print(f"File not found: {pdf_path}")
+        sys.exit(1)
+
+    ensure_voice_ref()
+
     output_mp3 = pdf_path.with_suffix(".mp3")
 
     print(f"Extracting text from: {pdf_path.name}")
@@ -66,40 +112,38 @@ def main():
 
     print("Splitting text into chunks...")
     chunks = split_text(text, CHUNK_SIZE)
+    print(f"Chunks: {len(chunks)}")
 
-    print("Loading Piper voice (ONNX Runtime, macOS-native)...")
-    voice = PiperVoice.load(VOICE_PATH)
+    print("Loading XTTS v2 (CPU mode)...")
+    tts = TTS(model_name=MODEL_NAME, progress_bar=False)
 
-    with open(VOICE_CONFIG, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
+    try:
+        tts.to("cpu")
+    except Exception:
+        pass
 
-    sample_rate = cfg["audio"]["sample_rate"]
-    channels = 1
-    sample_width = 2  # int16 PCM
-
-    audio = AudioSegment.empty()
+    combined = AudioSegment.silent(duration=0)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        for i, text_chunk in enumerate(chunks):
-            wav_path = Path(tmpdir) / f"chunk_{i}.wav"
-            print(f"Generating audio chunk {i+1}/{len(chunks)}")
+        tmpdir = Path(tmpdir)
 
-            pcm_frames = []
-            for chunk in voice.synthesize(text_chunk):
-                pcm_frames.append(audiochunk_to_bytes(chunk))
+        for i, chunk in enumerate(chunks, start=1):
+            wav_path = tmpdir / f"chunk_{i:04d}.wav"
+            print(f"Generating audio chunk {i}/{len(chunks)}")
 
-            pcm_bytes = b"".join(pcm_frames)
+            tts.tts_to_file(
+                text=chunk,
+                file_path=str(wav_path),
+                speaker_wav=str(VOICE_REF),
+                language="en",
+            )
 
-            with wave.open(str(wav_path), "wb") as wf:
-                wf.setnchannels(channels)
-                wf.setsampwidth(sample_width)
-                wf.setframerate(sample_rate)
-                wf.writeframes(pcm_bytes)
-
-            audio += AudioSegment.from_wav(wav_path)
+            seg = AudioSegment.from_wav(wav_path)
+            seg = normalize(seg, TARGET_DBFS)
+            combined += seg + AudioSegment.silent(duration=PAUSE_MS)
 
     print(f"Exporting MP3: {output_mp3.name}")
-    audio.export(output_mp3, format="mp3", bitrate="192k")
+    combined.export(output_mp3, format="mp3", bitrate="192k")
 
     print("Done.")
 
